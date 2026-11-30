@@ -2,7 +2,8 @@ from langchain_classic.retrievers.multi_query import MultiQueryRetriever
 from langchain_classic.retrievers import ContextualCompressionRetriever
 from langchain_classic.retrievers.document_compressors import LLMChainExtractor
 from langchain_classic.retrievers import EnsembleRetriever
-from langchain_community.retrievers import BM25Retriever
+# Commented out to avoid importing deprecated langchain_community at module load
+# from langchain_community.retrievers import BM25Retriever
 from langchain_classic.retrievers import ParentDocumentRetriever
 from langchain_classic.storage import InMemoryStore
 from langchain_chroma import Chroma
@@ -11,7 +12,8 @@ from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
-from langchain_core.runnables import RunnablePassthrough
+from langchain_core.runnables import RunnablePassthrough, chain
+from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 import logging
 
@@ -167,7 +169,7 @@ TECH_DOCS = [
 def create_base_vectorstore():
     """Create a basic vector store for demos."""
     return Chroma.from_documents(
-        documents=TECH_DOCS,
+        documents=INFO_BURIED,
         embedding=OpenAIEmbeddings(model="text-embedding-3-small"),
     )
 
@@ -202,6 +204,57 @@ def demo_multi_query_retriever():
         print(
             f"\n{i+1}. [{doc.metadata.get('topic', 'N/A')}] {doc.page_content[:100]}..."
         )
+
+
+def demo_multi_query_retriever_prod():
+    """Production Multi-Query Retriever using LCEL, Pydantic structured output, and parallel batching.
+
+    Avoids langchain_classic and langchain_community completely.
+    """
+
+    class GeneratedQueries(BaseModel):
+        queries: list[str] = Field(
+            description="3 distinct search query variations capturing different angles of the question"
+        )
+
+    print("=" * 60)
+    print("PRODUCTION MULTI-QUERY RETRIEVER (LCEL + Structured Output)")
+    print("=" * 60)
+
+    vectorstore = create_base_vectorstore()
+    base_retriever = vectorstore.as_retriever(search_kwargs={"k": 2})
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0.3)
+
+    query_prompt = ChatPromptTemplate.from_template(
+        "Generate 3 different search queries to retrieve relevant documents for the "
+        "user question below. Vary phrasing and synonyms to overcome vector search limitations.\n\n"
+        "Original question: {question}"
+    )
+    query_generator = query_prompt | llm.with_structured_output(GeneratedQueries)
+
+    @chain
+    def multi_query_retrieve(question: str) -> list[Document]:
+        result = query_generator.invoke({"question": question})
+        all_queries = list(dict.fromkeys([question, *result.queries]))
+        print(f"\nGenerated Queries: {all_queries}\n")
+
+        # Execute vector searches concurrently across all query variations
+        doc_lists = base_retriever.batch(all_queries)
+
+        unique_docs: dict[str, Document] = {}
+        for doc_list in doc_lists:
+            for doc in doc_list:
+                unique_docs.setdefault(doc.page_content, doc)
+        return list(unique_docs.values())
+
+    query = "What tools can I use to build AI applications?"
+    print(f"\nOriginal Query: {query}")
+    docs = multi_query_retrieve.invoke(query)
+
+    print(f"Retrieved {len(docs)} unique documents:")
+    for i, doc in enumerate(docs):
+        print(f"\n{i+1}. [{doc.metadata.get('source', 'N/A')}] {doc.page_content[:100]}...")
+
 
 def demo_contextual_compression():
     """Contextual Compression extracts only relevant parts."""
@@ -241,6 +294,73 @@ def demo_contextual_compression():
         print(f"Length: {len(doc.page_content)} chars")
         print(f"Content: {doc.page_content}\n")
 
+
+def demo_contextual_compression_prod():
+    """Production Contextual Compression using LCEL, Pydantic structured output, and parallel batching.
+
+    Avoids langchain_classic and langchain_community completely.
+    """
+
+    class CompressedChunk(BaseModel):
+        is_relevant: bool = Field(
+            description="True if the context contains any information useful for answering the question"
+        )
+        extracted_content: str = Field(
+            description="Only the verbatim relevant sentences/passages from the context; empty string if irrelevant"
+        )
+
+    print("=" * 60)
+    print("PRODUCTION CONTEXTUAL COMPRESSION (LCEL + Parallel Batch)")
+    print("=" * 60)
+
+    vectorstore = create_base_vectorstore()
+    base_retriever = vectorstore.as_retriever(search_kwargs={"k": 4})
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+
+    compress_prompt = ChatPromptTemplate.from_template(
+        "Given the question and context below, extract ONLY the parts of the context "
+        "that are directly relevant to answering the question. Do not paraphrase or add info.\n\n"
+        "Question: {question}\n\n"
+        "Context:\n{context}"
+    )
+    extractor = compress_prompt | llm.with_structured_output(CompressedChunk)
+
+    @chain
+    def compress_retrieve(question: str) -> list[Document]:
+        docs = base_retriever.invoke(question)
+        if not docs:
+            return []
+
+        batch_inputs = [{"question": question, "context": d.page_content} for d in docs]
+        # Compress all retrieved chunks concurrently instead of sequentially
+        results = extractor.batch(batch_inputs)
+
+        compressed: list[Document] = []
+        for doc, res in zip(docs, results):
+            if res.is_relevant and res.extracted_content.strip():
+                compressed.append(
+                    Document(page_content=res.extracted_content.strip(), metadata=doc.metadata)
+                )
+        return compressed
+
+    query = "What frameworks exist for building LLM applications?"
+    print(f"\nQuery: {query}")
+
+    base_docs = vectorstore.as_retriever(search_kwargs={"k": 2}).invoke(query)
+    print("\n--- WITHOUT Compression (full chunks) ---")
+    for doc in base_docs:
+        print(f"Length: {len(doc.page_content)} chars")
+        print(f"Content: {doc.page_content[:150]}...\n")
+
+    compressed_docs = compress_retrieve.invoke(query)
+    print("\n--- WITH Compression (relevant only) ---")
+    for doc in compressed_docs:
+        print(f"Length: {len(doc.page_content)} chars | Source: {doc.metadata.get('source', 'N/A')}")
+        print(f"Content: {doc.page_content}\n")
+
+
 if __name__ == "__main__":
     # demo_multi_query_retriever()
-    demo_contextual_compression()
+    # demo_multi_query_retriever_prod()
+    # demo_contextual_compression()
+    demo_contextual_compression_prod()
