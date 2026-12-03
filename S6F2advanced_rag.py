@@ -404,9 +404,155 @@ def demo_ensemble_hybrid_search():
         print(f"Semantic top result: {semantic_results[0].page_content[:60]}...")
         print(f"Ensemble top result: {ensemble_results[0].page_content[:60]}...")
 
+def demo_parent_document_retriever():
+    """Parent Document Retriever: small chunks for search, large for context."""
+
+    print("=" * 60)
+    print("PARENT DOCUMENT RETRIEVER")
+    print("Small chunks for precise search, large chunks for context")
+    print("=" * 60)
+    # Long document to demonstrate parent/child splitting
+    long_doc = Document(
+        page_content="""
+# Complete Guide to Building AI Agents
+
+## Chapter 1: Introduction to AI Agents
+
+AI agents are autonomous systems that can perceive their environment, make decisions, and take actions to achieve goals. Unlike simple chatbots, agents can use tools, maintain state, and execute multi-step plans.
+
+The key components of an AI agent include:
+- A language model for reasoning
+- Tools for interacting with external systems
+- Memory for maintaining context
+- A planning mechanism for complex tasks
+
+## Chapter 2: Agent Frameworks
+
+Several frameworks exist for building AI agents:
+
+LangChain provides the foundational abstractions for chains and simple agents. It excels at straightforward tool-calling patterns and integrates with many LLM providers.
+
+LangGraph extends LangChain for complex, stateful agents. It introduces graph-based state management, enabling cycles, human-in-the-loop workflows, and persistent execution.
+
+CrewAI focuses on multi-agent collaboration, allowing teams of specialized agents to work together on complex tasks.
+
+## Chapter 3: Production Considerations
+
+Deploying agents to production requires careful attention to:
+- Error handling and fallbacks
+- Token usage optimization
+- Observability and tracing
+- Security and access control
+- State persistence and recovery
+
+LangSmith provides observability for LangChain/LangGraph applications, offering tracing, evaluation, and monitoring capabilities.
+        """,
+        metadata={"source": "ai_agents_guide.md"},
+    )
+
+    # Splitters
+    parent_splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
+    child_splitter = RecursiveCharacterTextSplitter(chunk_size=200, chunk_overlap=20)
+
+    # Storage
+    vectorstore = Chroma(
+        collection_name="parent_child_demo",
+        embedding_function=OpenAIEmbeddings(model="text-embedding-3-small"),
+    )
+    store = InMemoryStore()
+
+    # Create retriever
+    retriever = ParentDocumentRetriever(
+        vectorstore=vectorstore,
+        docstore=store,
+        child_splitter=child_splitter,
+        parent_splitter=parent_splitter,
+    )
+
+    # Add document
+    retriever.add_documents([long_doc])
+
+    # Search
+    query = "What is LangGraph used for?"
+
+    print(f"\nQuery: {query}")
+
+    # Regular retrieval (would get small chunks)
+    child_docs = vectorstore.similarity_search(query, k=1)
+    print(f"\n--- Child Chunk (what search found) ---")
+    print(f"Length: {len(child_docs[0].page_content)} chars")
+    print(f"Content: {child_docs[0].page_content}")
+
+    # Parent retrieval (gets full context)
+    parent_docs = retriever.invoke(query)
+    print(f"\n--- Parent Chunk (what's returned) ---")
+    print(f"Length: {len(parent_docs[0].page_content)} chars")
+    print(f"Content preview: {parent_docs[0].page_content[:300]}...")
+
+def demo_advanced_rag_chain():
+    """Complete RAG chain with advanced retrieval."""
+
+    print("=" * 60)
+    print("COMPLETE ADVANCED RAG CHAIN")
+    print("Multi-query + Compression + RAG")
+    print("=" * 60)
+
+    vectorstore = create_base_vectorstore()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none", temperature=0)
+
+    # Multi-query for better recall
+    multi_retriever = MultiQueryRetriever.from_llm(
+        retriever=vectorstore.as_retriever(search_kwargs={"k": 3}), llm=llm
+    )
+
+    # Compression to focus on relevant info
+    compressor = LLMChainExtractor.from_llm(llm)
+    advanced_retriever = ContextualCompressionRetriever(
+        base_compressor=compressor, base_retriever=multi_retriever
+    )
+
+    # RAG prompt
+    prompt = ChatPromptTemplate.from_template(
+        """
+Answer the question based on the following context. Be specific and cite which technologies you're referring to.
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:"""
+    )
+
+    def format_docs(docs):
+        return "\n\n".join(doc.page_content for doc in docs)
+
+    # Build chain
+    rag_chain = (
+        {"context": advanced_retriever | format_docs, "question": RunnablePassthrough()}
+        | prompt
+        | llm
+        | StrOutputParser()
+    )
+
+    # Test
+    questions = [
+        "What options do I have for building AI agents?",
+        "How can I store and search embeddings?",
+    ]
+
+    for q in questions:
+        print(f"\nQ: {q}")
+        answer = rag_chain.invoke(q)
+        print(f"A: {answer}")
+
 if __name__ == "__main__":
     # demo_multi_query_retriever()
     # demo_multi_query_retriever_prod()
     # demo_contextual_compression()
     # demo_contextual_compression_prod()
-    demo_ensemble_hybrid_search()
+    # demo_ensemble_hybrid_search()
+    # demo_parent_document_retriever()
+    demo_advanced_rag_chain()
+
+    
